@@ -1,0 +1,4 @@
+{
+  "coc.preferences.formatOnSave": false,
+  "typescript.preferences.importModuleSpecifier": "non-relative"
+}
