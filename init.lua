@@ -985,6 +985,7 @@ require('lazy').setup({
           { name = 'nvim_lsp' },
           { name = 'luasnip' },
           { name = 'path' },
+          { name = 'supermaven' },
         },
       }
     end,
@@ -1133,60 +1134,222 @@ require('lazy').setup({
   },
 
   {
-    'NickvanDyke/opencode.nvim',
-    tag = 'v0.4.0',
+    'nickjvandyke/opencode.nvim',
+    version = '*', -- Latest stable release
     dependencies = {
-      -- Recommended for `ask()` and `select()`.
-      -- Required for `toggle()`.
-      { 'folke/snacks.nvim', lazy = false, priority = 1000, opts = { input = {}, picker = {} } },
+      -- `input` enhances `ask()`, `picker` enhances `select()`, `terminal` used below to run the server.
+      { 'folke/snacks.nvim', lazy = false, priority = 1000, opts = { input = {}, picker = {}, terminal = {} } },
     },
     config = function()
-      vim.g.opencode_opts = {
-        -- Your configuration, if any — see `lua/opencode/config.lua`
+      local opencode_cmd = 'opencode --port'
+      ---@type snacks.terminal.Opts
+      local snacks_terminal_opts = {
+        win = {
+          position = 'right',
+          enter = false,
+        },
       }
 
-      -- Required for `vim.g.opencode_opts.auto_reload`
-      vim.opt.autoread = true
+      -- v0.14.0 removed the built-in provider system (which auto-detected tmux),
+      -- so we reimplement the multiplexer providers on top of `opts.server.start`.
+      --
+      -- Each provider: available() -> boolean, pane() -> id?, start(), stop().
+      -- `pane()` re-validates the cached id so a pane closed by hand doesn't wedge us.
+
+      ---Run a command, returning its trimmed output. Raises on non-zero exit.
+      ---@param cmd string[]
+      ---@return string
+      local function run(cmd)
+        local out = vim.fn.system(cmd)
+        if vim.v.shell_error ~= 0 then
+          error(cmd[1] .. ' failed: ' .. vim.trim(out))
+        end
+        return vim.trim(out)
+      end
+
+      local tmux = { name = 'tmux' }
+
+      function tmux.available()
+        return vim.env.TMUX ~= nil and vim.fn.executable 'tmux' == 1
+      end
+
+      ---@return string? pane_id
+      function tmux.pane()
+        if tmux.pane_id then
+          vim.fn.system { 'tmux', 'list-panes', '-t', tmux.pane_id }
+          if vim.v.shell_error ~= 0 then
+            tmux.pane_id = nil
+          end
+        end
+        return tmux.pane_id
+      end
+
+      function tmux.start()
+        if tmux.pane() then
+          return
+        end
+
+        tmux.pane_id = run {
+          'tmux',
+          'split-window',
+          '-d', -- Don't focus the new pane
+          '-h', -- Split side-by-side; use '-v' for above/below
+          '-c',
+          vim.fn.getcwd(), -- Server discovery only accepts servers whose CWD overlaps Neovim's
+          '-P',
+          '-F',
+          '#{pane_id}',
+          opencode_cmd,
+        }
+
+        -- Keep opencode's OSC escape sequences from leaking into the Neovim buffer
+        -- (e.g. a stray "=31337;OK"). Costs image rendering + terminal clipboard in that pane.
+        vim.fn.system { 'tmux', 'set-option', '-t', tmux.pane_id, '-p', 'allow-passthrough', 'off' }
+      end
+
+      function tmux.stop()
+        local pane_id = tmux.pane()
+        if pane_id then
+          vim.fn.system { 'tmux', 'kill-pane', '-t', pane_id }
+          tmux.pane_id = nil
+        end
+      end
+
+      local herdr = { name = 'herdr' }
+
+      -- `HERDR_ENV` is what proves we're *inside* a Herdr pane; the binary alone doesn't.
+      function herdr.available()
+        return vim.env.HERDR_ENV == '1' and vim.fn.executable 'herdr' == 1
+      end
+
+      ---@return string? pane_id
+      function herdr.pane()
+        if herdr.pane_id then
+          vim.fn.system { 'herdr', 'pane', 'get', herdr.pane_id }
+          if vim.v.shell_error ~= 0 then
+            herdr.pane_id = nil
+          end
+        end
+        return herdr.pane_id
+      end
+
+      function herdr.start()
+        if herdr.pane() then
+          return
+        end
+
+        -- Unlike tmux, `pane split` takes no command — it opens a shell, then we run in it.
+        local split = vim.json.decode(run {
+          'herdr',
+          'pane',
+          'split',
+          '--pane',
+          vim.env.HERDR_PANE_ID, -- Explicit target; don't inherit another client's focus
+          '--direction',
+          'right',
+          '--cwd',
+          vim.fn.getcwd(), -- As above: discovery requires an overlapping CWD
+          '--no-focus', -- Keep the cursor in Neovim, like tmux's '-d'
+        })
+        herdr.pane_id = split.result.pane.pane_id
+
+        -- `exec` replaces the pane's shell with opencode, so the pane closes when
+        -- opencode exits — matching tmux, where the command *is* the pane's process.
+        run { 'herdr', 'pane', 'run', herdr.pane_id, 'exec ' .. opencode_cmd }
+      end
+
+      function herdr.stop()
+        local pane_id = herdr.pane()
+        if pane_id then
+          vim.fn.system { 'herdr', 'pane', 'close', pane_id }
+          herdr.pane_id = nil
+        end
+      end
+
+      ---The first available provider, or `nil` to fall back to snacks.terminal.
+      ---Herdr is checked first: it's the more specific signal, and running Herdr
+      ---inside tmux would otherwise leak `$TMUX` and split the wrong multiplexer.
+      ---@return table?
+      local function provider()
+        for _, candidate in ipairs { herdr, tmux } do
+          if candidate.available() then
+            return candidate
+          end
+        end
+      end
+
+      ---@type opencode.Opts
+      vim.g.opencode_opts = {
+        -- Your configuration, if any — goto definition on `opencode.Opts` for details
+        server = {
+          -- Called when opencode.nvim can't find a running `opencode ... --port`.
+          start = function()
+            local mux = provider()
+            if mux then
+              mux.start()
+            else
+              require('snacks.terminal').open(opencode_cmd, snacks_terminal_opts)
+            end
+          end,
+        },
+      }
+
+      -- NOTE: `vim.opt.autoread` is no longer needed — the plugin sets it itself
+      -- unless you've set it explicitly (see `opts.events.reload.enabled`).
 
       -- Recommended/example keymaps
       vim.keymap.set({ 'n', 'x' }, '<leader>oa', function()
-        require('opencode').ask('@this: ', { submit = true })
+        require('opencode').ask '@this: '
       end, { desc = 'Ask about this' })
 
       vim.keymap.set({ 'n', 'x' }, '<leader>os', function()
         require('opencode').select()
-      end, { desc = 'Select prompt' })
+      end, { desc = 'Select prompt/command' })
 
       vim.keymap.set({ 'n', 'x' }, '<leader>o+', function()
-        require('opencode').prompt '@this'
+        require('opencode').prompt '@this '
       end, { desc = 'Add this' })
 
-      vim.keymap.set('n', '<leader>ot', function()
-        require('opencode').toggle()
-      end, { desc = 'Toggle embedded' })
+      -- New in v0.14.0: operator-pending mapping to append a motion/range
+      vim.keymap.set({ 'n', 'x' }, 'go', function()
+        return require('opencode').operator '@this '
+      end, { expr = true, desc = 'Append range to OpenCode' })
 
-      vim.keymap.set('n', '<leader>oc', function()
-        require('opencode').command()
-      end, { desc = 'Select command' })
+      vim.keymap.set('n', 'goo', function()
+        return require('opencode').operator '@this ' .. '_'
+      end, { expr = true, desc = 'Append line to OpenCode' })
+
+      vim.keymap.set('n', '<leader>ot', function()
+        local mux = provider()
+        if mux then
+          if mux.pane() then
+            mux.stop()
+          else
+            mux.start()
+          end
+        else
+          require('snacks.terminal').toggle(opencode_cmd, snacks_terminal_opts)
+        end
+      end, { desc = 'Toggle OpenCode' })
 
       vim.keymap.set('n', '<leader>on', function()
-        require('opencode').command 'session_new'
+        require('opencode').command 'session.new'
       end, { desc = 'New session' })
 
       vim.keymap.set('n', '<leader>oi', function()
-        require('opencode').command 'session_interrupt'
+        require('opencode').command 'session.interrupt'
       end, { desc = 'Interrupt session' })
 
       vim.keymap.set('n', '<leader>oA', function()
-        require('opencode').command 'agent_cycle'
+        require('opencode').command 'agent.cycle'
       end, { desc = 'Cycle selected agent' })
 
       vim.keymap.set('n', '<S-C-u>', function()
-        require('opencode').command 'messages_half_page_up'
+        require('opencode').command 'session.half.page.up'
       end, { desc = 'Messages half page up' })
 
       vim.keymap.set('n', '<S-C-d>', function()
-        require('opencode').command 'messages_half_page_down'
+        require('opencode').command 'session.half.page.down'
       end, { desc = 'Messages half page down' })
     end,
   },
@@ -1199,106 +1362,16 @@ require('lazy').setup({
     end,
   },
   {
-    'folke/sidekick.nvim',
-    enabled = false,
-    opts = {
-      -- add any options here
-      cli = {
-        mux = {
-          backend = 'tmux',
-          enabled = true,
-        },
-      },
-    },
-    keys = {
-      {
-        '<tab>',
-        function()
-          -- if there is a next edit, jump to it, otherwise apply it if any
-          if not require('sidekick').nes_jump_or_apply() then
-            return '<Tab>' -- fallback to normal tab
-          end
-        end,
-        expr = true,
-        desc = 'Goto/Apply Next Edit Suggestion',
-      },
-      {
-        '<c-.>',
-        function()
-          require('sidekick.cli').toggle()
-        end,
-        desc = 'Sidekick Toggle',
-        mode = { 'n', 't', 'i', 'x' },
-      },
-      {
-        '<leader>aa',
-        function()
-          require('sidekick.cli').toggle()
-        end,
-        desc = 'Sidekick Toggle CLI',
-      },
-      {
-        '<leader>as',
-        function()
-          require('sidekick.cli').select()
-        end,
-        -- Or to select only installed tools:
-        -- require("sidekick.cli").select({ filter = { installed = true } })
-        desc = 'Select CLI',
-      },
-      {
-        '<leader>ad',
-        function()
-          require('sidekick.cli').close()
-        end,
-        desc = 'Detach a CLI Session',
-      },
-      {
-        '<leader>at',
-        function()
-          require('sidekick.cli').send { msg = '{this}' }
-        end,
-        mode = { 'x', 'n' },
-        desc = 'Send This',
-      },
-      {
-        '<leader>af',
-        function()
-          require('sidekick.cli').send { msg = '{file}' }
-        end,
-        desc = 'Send File',
-      },
-      {
-        '<leader>av',
-        function()
-          require('sidekick.cli').send { msg = '{selection}' }
-        end,
-        mode = { 'x' },
-        desc = 'Send Visual Selection',
-      },
-      {
-        '<leader>ap',
-        function()
-          require('sidekick.cli').prompt()
-        end,
-        mode = { 'n', 'x' },
-        desc = 'Sidekick Select Prompt',
-      },
-      -- Example of a keybinding to open Claude directly
-      {
-        '<leader>ac',
-        function()
-          require('sidekick.cli').toggle { name = 'claude', focus = true }
-        end,
-        desc = 'Sidekick Toggle Claude',
-      },
-    },
-    {
-      'blazejkustra/react-compiler-marker',
-      ft = { 'javascript', 'javascriptreact', 'typescript', 'typescriptreact' },
-      build = './scripts/build-nvim.sh',
-      opts = {},
-    },
+    'blazejkustra/react-compiler-marker',
+    ft = { 'javascript', 'javascriptreact', 'typescript', 'typescriptreact' },
+    build = './scripts/build-nvim.sh',
+    opts = {},
+  },
+  {
+    'supermaven-inc/supermaven-nvim',
+    config = function()
+      require('supermaven-nvim').setup {}
+    end,
   },
 }, {
   ui = {
