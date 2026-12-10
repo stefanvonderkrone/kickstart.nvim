@@ -737,6 +737,8 @@ require('lazy').setup({
         --    https://github.com/pmizio/typescript-tools.nvim
         --
         -- But for many setups, the LSP (`ts_ls`) will work just fine
+        oxlint = {},
+
         ts_ls = {
           settings = {
             typescript = {
@@ -858,12 +860,12 @@ require('lazy').setup({
         -- python = { "isort", "black" },
         --
         -- You can use 'stop_after_first' to run the first available formatter from the list
-        javascript = { 'eslint_d', 'oxfmt' },
-        javascriptreact = { 'eslint_d', 'oxfmt' },
-        typescript = { 'eslint_d', 'oxfmt' },
-        typescriptreact = { 'eslint_d', 'oxfmt' },
+        javascript = { 'oxfmt' },
+        javascriptreact = { 'oxfmt' },
+        typescript = { 'oxfmt' },
+        typescriptreact = { 'oxfmt' },
         json = { 'oxfmt' },
-        css = { 'eslint_d', 'oxfmt' },
+        css = { 'oxfmt' },
 
         odin = { 'odinfmt' },
       },
@@ -1097,6 +1099,9 @@ require('lazy').setup({
     end,
   },
 
+  -- Show the enclosing function, class, or block at the top of the window
+  { 'nvim-treesitter/nvim-treesitter-context', opts = {} },
+
   -- The following comments only work if you have downloaded the kickstart repo, not just copy pasted the
   -- init.lua. If you want these files, they are in the repository, so you can just download them and
   -- place them in the correct locations.
@@ -1135,222 +1140,203 @@ require('lazy').setup({
 
   {
     'nickjvandyke/opencode.nvim',
-    version = '*', -- Latest stable release
+    -- Tracks `main`, which supports OpenCode v2. Stable tags (`version = '*'`) support only OpenCode v1.
+    version = false,
     dependencies = {
-      -- `input` enhances `ask()`, `picker` enhances `select()`, `terminal` used below to run the server.
-      { 'folke/snacks.nvim', lazy = false, priority = 1000, opts = { input = {}, picker = {}, terminal = {} } },
+      -- `input` enhances `ask()`, `picker` enhances `select()`.
+      { 'folke/snacks.nvim', lazy = false, priority = 1000, opts = { input = {}, picker = {} } },
     },
     config = function()
-      local opencode_cmd = 'opencode --port'
-      ---@type snacks.terminal.Opts
-      local snacks_terminal_opts = {
-        win = {
-          position = 'right',
-          enter = false,
-        },
-      }
-
-      -- v0.14.0 removed the built-in provider system (which auto-detected tmux),
-      -- so we reimplement the multiplexer providers on top of `opts.server.start`.
-      --
-      -- Each provider: available() -> boolean, pane() -> id?, start(), stop().
-      -- `pane()` re-validates the cached id so a pane closed by hand doesn't wedge us.
-
-      ---Run a command, returning its trimmed output. Raises on non-zero exit.
-      ---@param cmd string[]
-      ---@return string
-      local function run(cmd)
-        local out = vim.fn.system(cmd)
-        if vim.v.shell_error ~= 0 then
-          error(cmd[1] .. ' failed: ' .. vim.trim(out))
-        end
-        return vim.trim(out)
-      end
-
-      local tmux = { name = 'tmux' }
-
-      function tmux.available()
-        return vim.env.TMUX ~= nil and vim.fn.executable 'tmux' == 1
-      end
-
-      ---@return string? pane_id
-      function tmux.pane()
-        if tmux.pane_id then
-          vim.fn.system { 'tmux', 'list-panes', '-t', tmux.pane_id }
-          if vim.v.shell_error ~= 0 then
-            tmux.pane_id = nil
-          end
-        end
-        return tmux.pane_id
-      end
-
-      function tmux.start()
-        if tmux.pane() then
-          return
-        end
-
-        tmux.pane_id = run {
-          'tmux',
-          'split-window',
-          '-d', -- Don't focus the new pane
-          '-h', -- Split side-by-side; use '-v' for above/below
-          '-c',
-          vim.fn.getcwd(), -- Server discovery only accepts servers whose CWD overlaps Neovim's
-          '-P',
-          '-F',
-          '#{pane_id}',
-          opencode_cmd,
-        }
-
-        -- Keep opencode's OSC escape sequences from leaking into the Neovim buffer
-        -- (e.g. a stray "=31337;OK"). Costs image rendering + terminal clipboard in that pane.
-        vim.fn.system { 'tmux', 'set-option', '-t', tmux.pane_id, '-p', 'allow-passthrough', 'off' }
-      end
-
-      function tmux.stop()
-        local pane_id = tmux.pane()
-        if pane_id then
-          vim.fn.system { 'tmux', 'kill-pane', '-t', pane_id }
-          tmux.pane_id = nil
-        end
-      end
-
-      local herdr = { name = 'herdr' }
-
-      -- `HERDR_ENV` is what proves we're *inside* a Herdr pane; the binary alone doesn't.
-      function herdr.available()
-        return vim.env.HERDR_ENV == '1' and vim.fn.executable 'herdr' == 1
-      end
-
-      ---@return string? pane_id
-      function herdr.pane()
-        if herdr.pane_id then
-          vim.fn.system { 'herdr', 'pane', 'get', herdr.pane_id }
-          if vim.v.shell_error ~= 0 then
-            herdr.pane_id = nil
-          end
-        end
-        return herdr.pane_id
-      end
-
-      function herdr.start()
-        if herdr.pane() then
-          return
-        end
-
-        -- Unlike tmux, `pane split` takes no command — it opens a shell, then we run in it.
-        local split = vim.json.decode(run {
-          'herdr',
-          'pane',
-          'split',
-          '--pane',
-          vim.env.HERDR_PANE_ID, -- Explicit target; don't inherit another client's focus
-          '--direction',
-          'right',
-          '--cwd',
-          vim.fn.getcwd(), -- As above: discovery requires an overlapping CWD
-          '--no-focus', -- Keep the cursor in Neovim, like tmux's '-d'
-        })
-        herdr.pane_id = split.result.pane.pane_id
-
-        -- `exec` replaces the pane's shell with opencode, so the pane closes when
-        -- opencode exits — matching tmux, where the command *is* the pane's process.
-        run { 'herdr', 'pane', 'run', herdr.pane_id, 'exec ' .. opencode_cmd }
-      end
-
-      function herdr.stop()
-        local pane_id = herdr.pane()
-        if pane_id then
-          vim.fn.system { 'herdr', 'pane', 'close', pane_id }
-          herdr.pane_id = nil
-        end
-      end
-
-      ---The first available provider, or `nil` to fall back to snacks.terminal.
-      ---Herdr is checked first: it's the more specific signal, and running Herdr
-      ---inside tmux would otherwise leak `$TMUX` and split the wrong multiplexer.
-      ---@return table?
-      local function provider()
-        for _, candidate in ipairs { herdr, tmux } do
-          if candidate.available() then
-            return candidate
-          end
-        end
-      end
-
-      ---@type opencode.Opts
-      vim.g.opencode_opts = {
-        -- Your configuration, if any — goto definition on `opencode.Opts` for details
-        server = {
-          -- Called when opencode.nvim can't find a running `opencode ... --port`.
-          start = function()
-            local mux = provider()
-            if mux then
-              mux.start()
-            else
-              require('snacks.terminal').open(opencode_cmd, snacks_terminal_opts)
+      -- opencode.nvim has no Herdr or Rex support, so this opens the OpenCode TUI in a
+      -- multiplexer pane. Each backend has `available`, `alive`, `split`, `close`, and `send_text`.
+      local backends = {
+        herdr = {
+          available = function()
+            return vim.env.HERDR_ENV == '1' and vim.fn.executable 'herdr' == 1
+          end,
+          alive = function(pane_id)
+            vim.fn.system { 'herdr', 'pane', 'get', pane_id }
+            return vim.v.shell_error == 0
+          end,
+          split = function()
+            local out = vim.fn.system {
+              'herdr',
+              'pane',
+              'split',
+              '--pane',
+              vim.env.HERDR_PANE_ID,
+              '--direction',
+              'right',
+              '--cwd',
+              vim.fn.getcwd(),
+              '--no-focus',
+            }
+            if vim.v.shell_error ~= 0 then
+              return nil, out
             end
+            local pane_id = vim.json.decode(out).result.pane.pane_id
+            vim.fn.system { 'herdr', 'pane', 'run', pane_id, 'exec opencode' }
+            return pane_id
+          end,
+          close = function(pane_id)
+            vim.fn.system { 'herdr', 'pane', 'close', pane_id }
+          end,
+          send_text = function(pane_id, text)
+            vim.fn.system { 'herdr', 'pane', 'send-text', pane_id, text }
+          end,
+        },
+        rex = {
+          available = function()
+            return vim.env.REX_BLOCK ~= nil and vim.fn.executable 'rex' == 1
+          end,
+          alive = function(pane_id)
+            vim.fn.system { 'rex', 'block', 'inspect', pane_id }
+            return vim.v.shell_error == 0
+          end,
+          split = function()
+            local out = vim.fn.system {
+              'rex',
+              'split',
+              '-b',
+              vim.env.REX_BLOCK,
+              '--cwd',
+              vim.fn.getcwd(),
+              '--focus=false',
+              '--json',
+              '--',
+              'opencode',
+            }
+            if vim.v.shell_error ~= 0 then
+              return nil, out
+            end
+            return vim.json.decode(out).block_ids[1]
+          end,
+          close = function(pane_id)
+            vim.fn.system { 'rex', 'block', 'close', pane_id }
+          end,
+          send_text = function(pane_id, text)
+            vim.fn.system { 'rex', 'send', '-b', pane_id, text }
           end,
         },
       }
 
-      -- NOTE: `vim.opt.autoread` is no longer needed — the plugin sets it itself
-      -- unless you've set it explicitly (see `opts.events.reload.enabled`).
+      local mux = {}
 
-      -- Recommended/example keymaps
+      function mux.backend()
+        -- Herdr first: inside Herdr running in Rex, REX_BLOCK is also inherited.
+        for _, name in ipairs { 'herdr', 'rex' } do
+          if backends[name].available() then
+            return backends[name]
+          end
+        end
+      end
+
+      function mux.available()
+        return mux.backend() ~= nil
+      end
+
+      ---@return string? pane_id
+      function mux.pane()
+        if mux.pane_id and not mux.backend().alive(mux.pane_id) then
+          mux.pane_id = nil
+        end
+        return mux.pane_id
+      end
+
+      function mux.start()
+        if mux.pane() then
+          return
+        end
+        local pane_id, err = mux.backend().split()
+        if not pane_id then
+          vim.notify('OpenCode pane split failed: ' .. vim.trim(err or ''), vim.log.levels.ERROR)
+          return
+        end
+        mux.pane_id = pane_id
+      end
+
+      function mux.stop()
+        local pane_id = mux.pane()
+        if pane_id then
+          mux.backend().close(pane_id)
+          mux.pane_id = nil
+        end
+      end
+
+      ---@type opencode.Opts
+      vim.g.opencode_opts = mux.available() and { server = { start = mux.start } } or {}
+
+      -- Target the session that the TUI in the multiplexer pane shows. The TUI plugin in
+      -- ~/.config/opencode/plugins/nvim-session reports it. On the TUI home screen,
+      -- create a session and tell the TUI to open it.
+      local Promise = require 'opencode.promise'
+      local Server = require 'opencode.server'
+      local default_resolve_session = Server.resolve_session
+      local state_dir = (vim.env.XDG_STATE_HOME or (vim.env.HOME .. '/.local/state')) .. '/opencode-nvim/'
+
+      function Server:resolve_session()
+        local pane_id = mux.pane()
+        if not pane_id then
+          return default_resolve_session(self)
+        end
+        local state_file = state_dir .. pane_id:gsub('[^%w_-]', '_')
+        local ok, lines = pcall(vim.fn.readfile, state_file .. '.json')
+        if not ok or #lines == 0 then
+          return default_resolve_session(self)
+        end
+
+        local session_id = vim.json.decode(table.concat(lines)).sessionID
+        if session_id ~= vim.NIL then
+          return Promise.resolve { id = session_id }
+        end
+
+        return self:request('/api/session', 'POST', { location = { directory = vim.fn.getcwd() } }):next(function(response)
+          vim.fn.writefile({ response.data.id }, state_file .. '.navigate')
+          return response.data
+        end)
+      end
+
       vim.keymap.set({ 'n', 'x' }, '<leader>oa', function()
         require('opencode').ask '@this: '
-      end, { desc = 'Ask about this' })
+      end, { desc = 'Ask OpenCode' })
 
       vim.keymap.set({ 'n', 'x' }, '<leader>os', function()
         require('opencode').select()
-      end, { desc = 'Select prompt/command' })
+      end, { desc = 'Select OpenCode' })
 
+      -- Types the `@this` location into the TUI prompt input in the multiplexer pane, without sending it.
       vim.keymap.set({ 'n', 'x' }, '<leader>o+', function()
-        require('opencode').prompt '@this '
-      end, { desc = 'Add this' })
+        local pane_id = mux.pane()
+        if not pane_id then
+          vim.notify('No OpenCode pane. Open it with <leader>ot.', vim.log.levels.WARN)
+          return
+        end
+        local Context = require 'opencode.context'
+        local context = Context.new()
+        local location = require('opencode.context.builtins').this(context)
+        context:clear()
+        if location then
+          mux.backend().send_text(pane_id, location .. ' ')
+        end
+      end, { desc = 'Add this to OpenCode prompt' })
 
-      -- New in v0.14.0: operator-pending mapping to append a motion/range
       vim.keymap.set({ 'n', 'x' }, 'go', function()
-        return require('opencode').operator '@this '
-      end, { expr = true, desc = 'Append range to OpenCode' })
+        return require('opencode').operator '@this'
+      end, { expr = true, desc = 'Send range to OpenCode' })
 
       vim.keymap.set('n', 'goo', function()
-        return require('opencode').operator '@this ' .. '_'
-      end, { expr = true, desc = 'Append line to OpenCode' })
+        return require('opencode').operator '@this' .. '_'
+      end, { expr = true, desc = 'Send line to OpenCode' })
 
       vim.keymap.set('n', '<leader>ot', function()
-        local mux = provider()
-        if mux then
-          if mux.pane() then
-            mux.stop()
-          else
-            mux.start()
-          end
+        if not mux.available() then
+          vim.notify('Not inside Herdr or Rex', vim.log.levels.WARN)
+        elseif mux.pane() then
+          mux.stop()
         else
-          require('snacks.terminal').toggle(opencode_cmd, snacks_terminal_opts)
+          mux.start()
         end
       end, { desc = 'Toggle OpenCode' })
-
-      vim.keymap.set('n', '<leader>on', function()
-        require('opencode').command 'session.new'
-      end, { desc = 'New session' })
-
-      vim.keymap.set('n', '<leader>oi', function()
-        require('opencode').command 'session.interrupt'
-      end, { desc = 'Interrupt session' })
-
-      vim.keymap.set('n', '<leader>oA', function()
-        require('opencode').command 'agent.cycle'
-      end, { desc = 'Cycle selected agent' })
-
-      vim.keymap.set('n', '<S-C-u>', function()
-        require('opencode').command 'session.half.page.up'
-      end, { desc = 'Messages half page up' })
-
-      vim.keymap.set('n', '<S-C-d>', function()
-        require('opencode').command 'session.half.page.down'
-      end, { desc = 'Messages half page down' })
     end,
   },
   {
